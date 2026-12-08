@@ -1,0 +1,67 @@
+# Reloading the chat app's URL (CHAT_APP) of a stopped workspace brings it back: Coder's
+# offline page (400) on a page load becomes a page that sends the browser to mychat with the
+# URL it was on (?next=); the chat router starts that workspace and returns to the URL.
+# Only a 400 titled "Workspace Offline" (coder: coderd/workspaceapps/errors.go) qualifies:
+# a 400 from the app itself (e.g. its OAuth callback) passes through, or mychat would send
+# the browser straight back to it in a loop.
+# Scoped to the *.coder vhost; background requests (fetch, websockets) and other apps keep
+# Coder's answer. Only 400s are buffered, so the app's streams are untouched.
+# Istio's Envoy has no custom_response filter, hence Lua.
+# The host prefix in the Lua is CHAT_APP (chat-router/deployment.yaml): change both together.
+apiVersion: networking.istio.io/v1alpha3
+kind: EnvoyFilter
+metadata:
+  name: chat-app-resume
+  namespace: istio-ingress
+spec:
+  workloadSelector:
+    labels:
+      gateway.networking.k8s.io/gateway-name: external-gateway
+  configPatches:
+    - applyTo: HTTP_FILTER
+      match:
+        context: GATEWAY
+        listener:
+          filterChain:
+            filter:
+              name: envoy.filters.network.http_connection_manager
+              subFilter:
+                name: envoy.filters.http.router
+      patch:
+        operation: INSERT_BEFORE
+        value:
+          name: chat-app-resume
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua
+            source_codes:
+              chat-app-resume:
+                inline_string: |
+                  function envoy_on_request(h)
+                    local host = h:headers():get(":authority") or ""
+                    if h:headers():get("sec-fetch-mode") == "navigate" and host:find("^openchamber%-%-") then
+                      h:streamInfo():dynamicMetadata():set("chat-app-resume", "navigate", true)
+                    end
+                  end
+                  function envoy_on_response(h)
+                    if h:headers():get(":status") ~= "400" then return end
+                    if not h:streamInfo():dynamicMetadata():get("chat-app-resume") then return end
+                    local body = h:body()
+                    if not body or not body:getBytes(0, body:length()):find("Workspace Offline", 1, true) then return end
+                    body:setBytes("<!doctype html><script>location.replace('https://mychat.${GENAI_BASE_DOMAIN}/?next='"
+                      .. "+encodeURIComponent(location.href))</script>")
+                    h:headers():replace("content-type", "text/html; charset=utf-8")
+                    h:headers():replace("cache-control", "no-store")
+                  end
+    - applyTo: VIRTUAL_HOST
+      match:
+        context: GATEWAY
+        routeConfiguration:
+          vhost:
+            name: "*.coder.${GENAI_BASE_DOMAIN}:443"
+      patch:
+        operation: MERGE
+        value:
+          typed_per_filter_config:
+            chat-app-resume:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.LuaPerRoute
+              name: chat-app-resume
